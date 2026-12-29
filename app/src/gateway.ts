@@ -117,7 +117,7 @@ export async function handleChat(req: ChatRequest, deps: Deps): Promise<ChatResu
   }
   if (!tier || !reservation) {
     deps.log(rejectedRecord({ userId: req.userId, tier: wanted, now: deps.now() }));
-    return { status: 429, body: { error: 'budget_exceeded', message: 'Daily token budget used up. It resets at 00:00 UTC.' } };
+    return { status: 429, body: { error: 'budget_exceeded', message: 'Daily budget used up. It resets at 00:00 UTC.' } };
   }
 
   const model = config.models[tier];

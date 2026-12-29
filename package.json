@@ -1,7 +1,7 @@
 {
   "name": "bedrock-cost-controls",
   "version": "1.0.0",
-  "description": "A Lambda gateway in front of Amazon Bedrock Converse that enforces per-user daily token budgets in DynamoDB, routes between a cheap and a capable model, uses prompt caching and emits token metrics. AWS CDK, TypeScript.",
+  "description": "A Lambda gateway in front of Amazon Bedrock Converse that enforces per-user daily cost budgets (micro-dollars) in DynamoDB, routes between a cheap and a capable model, uses prompt caching and emits token metrics. AWS CDK, TypeScript.",
   "private": true,
   "license": "MIT-0",
   "engines": {
