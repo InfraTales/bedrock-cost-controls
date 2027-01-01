@@ -68,6 +68,9 @@ test('production dependency factory selects one SDK attempt explicitly', async (
 test.each([
   { usage: { inputTokens: 4, outputTokens: 4, totalTokens: undefined } },
   { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 2 } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4 } },
+  { usage: { inputTokens: 100001, outputTokens: 4, totalTokens: 100005 } },
+  { usage: { inputTokens: 4, outputTokens: 1025, totalTokens: 1029 } },
   { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4, cacheDetails: [{ ttl: '1h', inputTokens: 4 }] } },
   { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4, cacheDetails: [{ ttl: '5m', inputTokens: 3 }] } },
   { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 }, serviceTier: { type: 'priority' } },
@@ -77,4 +80,36 @@ test.each([
   mockBedrock.on(ConverseCommand).resolves(response);
   expect(await handleChat(request, deps())).toMatchObject({ status: 502, body: { error: 'usage_unknown' } });
   expect(mockDdb.commandCalls(TransactWriteCommand)).toHaveLength(1);
+});
+
+test('receipt includes the fixed model/price identity and successful cache evidence settles', async () => {
+  mockDdb.on(TransactWriteCommand).resolves({});
+  mockDdb.on(GetCommand).resolves({ Item: { used: 3 } });
+  mockBedrock.on(ConverseCommand).resolves({
+    usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4,
+      cacheDetails: [{ ttl: '5m', inputTokens: 4 }] },
+  });
+  expect(await handleChat(request, deps())).toMatchObject({ status: 200 });
+  const receipt = mockDdb.commandCalls(TransactWriteCommand)[0]?.args[0].input.TransactItems?.[1]?.Put?.Item;
+  expect(receipt).toMatchObject({ state: 'HELD', basis: {
+    sourceRegion: 'us-east-1', pricingVersion: '20261012084008',
+    priceKey: 'claude-haiku-5-5-global', modelId: 'global.anthropic.claude-haiku-5-5',
+    serviceTier: 'default', latency: 'standard', cacheWriteTtl: '5m',
+  } });
+  expect(receipt).not.toHaveProperty('expiresAt');
+});
+
+test('modeled cost over reservation raises an event and settles rather than hiding overage', async () => {
+  mockDdb.on(TransactWriteCommand).resolves({});
+  mockDdb.on(GetCommand).resolves({ Item: { used: 800 } });
+  mockBedrock.on(ConverseCommand).resolves({ usage: { inputTokens: 5000, outputTokens: 600, totalTokens: 5600 } });
+  const d = deps();
+  expect(await handleChat(request, d)).toMatchObject({ status: 200, body: { costMicroUsd: 800 } });
+  expect(d.log).toHaveBeenCalledWith(expect.objectContaining({ ReservationEstimateExceeded: 1, costMicroUsd: 800 }));
+});
+
+test('invalid config fails dependency construction with no calls', () => {
+  expect(() => defaultDeps({ ...lambdaEnv, FAST_MODEL_ID: 'global.anthropic.claude-sonnet-5-5' })).toThrow('approved snapshot');
+  expect(mockDdb.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  expect(mockBedrock.commandCalls(ConverseCommand)).toHaveLength(0);
 });

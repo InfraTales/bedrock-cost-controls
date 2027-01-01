@@ -1,7 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
-import * as bedrock from 'aws-cdk-lib/aws-bedrock';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as actions from 'aws-cdk-lib/aws-cloudwatch-actions';
@@ -13,14 +12,11 @@ import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subs from 'aws-cdk-lib/aws-sns-subscriptions';
 import type { Construct } from 'constructs';
 import { NAMESPACE } from '../../app/src/metrics';
+import { APPROVED_TIERS } from '../../app/src/config';
+import { PRICING_SOURCE_REGION, PRICING_VERSION } from '../../app/src/pricing';
 
 export const BUNDLE_DIR = path.join(__dirname, '..', '..', 'build', 'gateway');
 
-/** The two tiers. Model IDs and limits are from each model's card in the Bedrock docs. */
-export const TIERS = {
-  fast: { model: 'anthropic.claude-haiku-5-5', price: 'claude-haiku-5-5', maxTokens: 1024, minCacheTokens: 512, thinking: 'off' },
-  smart: { model: 'anthropic.claude-sonnet-5-5', price: 'claude-sonnet-5-5', maxTokens: 2048, minCacheTokens: 512, thinking: 'low' },
-} as const;
 
 export interface GatewayStackProps extends cdk.StackProps {
   /** Email for the cost alarm and the monthly budget. */
@@ -31,11 +27,7 @@ export interface GatewayStackProps extends cdk.StackProps {
   hourlyAlarmMicroUsd?: number;
   /** Account-wide monthly AWS Budgets limit in USD. */
   monthlyBudgetUsd?: number;
-  /**
-   * true: call application inference profiles that carry cost allocation tags. They
-   * copy the US geographic profiles (us.*), which cost 10% more than global ones.
-   * false: call the global profiles (global.*) directly, the cheapest option.
-   */
+  /** Legacy option; true is rejected because opaque app-profile pricing provenance is unsupported. */
   costTags?: boolean;
 }
 
@@ -45,20 +37,27 @@ export class GatewayStack extends cdk.Stack {
     if (!fs.existsSync(path.join(BUNDLE_DIR, 'index.js'))) {
       throw new Error(`No bundle at ${BUNDLE_DIR}. Run "npm run bundle" first.`);
     }
-    const costTags = props.costTags ?? false;
+    if (props.costTags) throw new Error('costTags application inference profiles are unsupported by the approved pricing mapping');
+    if (this.region !== PRICING_SOURCE_REGION) throw new Error(`Deploy only in ${PRICING_SOURCE_REGION} for the approved snapshot`);
 
-    // One item per user per day. TTL deletes counters a week after their day ends.
+    // Retain both daily counters and operation receipts, including unresolved evidence.
+    // No TTL is configured on new tables; old deployments require a migration gate.
     const table = new dynamodb.TableV2(this, 'Budgets', {
       partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
       billing: dynamodb.Billing.onDemand(),
-      timeToLiveAttribute: 'expiresAt',
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      deletionProtection: true,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+
+    // Explicitly request TTL disabled for migration from the old expiresAt policy.
+    // Existing stacks must drain/export and verify the service state before resuming.
+    (table.node.defaultChild as dynamodb.CfnGlobalTable).timeToLiveSpecification = { attributeName: 'expiresAt', enabled: false };
 
     const logGroup = new logs.LogGroup(this, 'GatewayLogs', {
       retention: logs.RetentionDays.ONE_MONTH,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
     // Our own role, so the function can write only to its own log group.
@@ -73,14 +72,15 @@ export class GatewayStack extends cdk.Stack {
 
     const env: Record<string, string> = {
       TABLE_NAME: table.tableName,
+      PRICING_VERSION,
       DAILY_BUDGET_MICRO_USD: String(props.dailyBudgetMicroUsd ?? 500_000),
     };
-    for (const [tier, t] of Object.entries(TIERS)) {
+    for (const [tier, t] of Object.entries(APPROVED_TIERS)) {
       const prefix = tier.toUpperCase();
-      const modelId = costTags ? this.taggedProfile(tier, t.model, role) : this.globalProfile(tier, t.model, role);
+      const modelId = this.globalProfile(tier, t.model, role);
       Object.assign(env, {
         [`${prefix}_MODEL_ID`]: modelId,
-        [`${prefix}_PRICE_KEY`]: `${t.price}-${costTags ? 'geo' : 'global'}`,
+        [`${prefix}_PRICE_KEY`]: t.priceKey,
         [`${prefix}_MAX_TOKENS`]: String(t.maxTokens),
         [`${prefix}_MIN_CACHE_TOKENS`]: String(t.minCacheTokens),
         [`${prefix}_THINKING`]: t.thinking,
@@ -128,6 +128,19 @@ export class GatewayStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
     alarm.addAlarmAction(new actions.SnsAction(topic));
+    for (const name of ['AccountingUnresolved', 'ReservationEstimateExceeded'] as const) {
+      const guardAlarm = new cloudwatch.Alarm(this, `${name}Alarm`, {
+        alarmDescription: name === 'AccountingUnresolved'
+          ? 'An accounting outcome is unresolved; reconcile its retained receipt.'
+          : 'A modeled inference cost exceeded its original reservation.',
+        metric: new cloudwatch.Metric({ namespace: NAMESPACE, metricName: name, statistic: 'Sum', period: cdk.Duration.minutes(5) }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+      guardAlarm.addAlarmAction(new actions.SnsAction(topic));
+    }
 
     // The backstop: the whole account's monthly bill. Claude models bill through AWS
     // Marketplace, not under the Amazon Bedrock service, so we don't filter by service.
@@ -146,7 +159,7 @@ export class GatewayStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'GatewayUrl', { value: url.url });
     new cdk.CfnOutput(this, 'TableName', { value: table.tableName });
     new cdk.CfnOutput(this, 'FunctionName', { value: fn.functionName });
-    this.acknowledgeFindings({ role, topic, table, logGroup, costTags });
+    this.acknowledgeFindings({ role, topic, logGroup });
   }
 
   /**
@@ -177,43 +190,9 @@ export class GatewayStack extends cdk.Stack {
     return profileId;
   }
 
-  /**
-   * Application inference profile: our own profile with tags that reach Cost Explorer
-   * once you activate them as cost allocation tags. It copies the US geo profile.
-   */
-  private taggedProfile(tier: string, model: string, role: iam.Role): string {
-    const source = `arn:${this.partition}:bedrock:${this.region}:${this.account}:inference-profile/us.${model}`;
-    const profile = new bedrock.CfnApplicationInferenceProfile(this, `${tier}Profile`, {
-      inferenceProfileName: `${this.stackName}-${tier}`,
-      description: `Bedrock gateway ${tier} tier`,
-      modelSource: { copyFrom: source },
-      tags: [
-        { key: 'app', value: 'bedrock-gateway' },
-        { key: 'tier', value: tier },
-      ],
-    });
-    role.addToPolicy(
-      new iam.PolicyStatement({
-        sid: `${tier}AppProfile`,
-        actions: ['bedrock:InvokeModel'],
-        resources: [profile.attrInferenceProfileArn, source],
-      }),
-    );
-    // The US profile routes to several Regions, and which ones depends on the source
-    // Region, so the model ARN keeps a Region wildcard. It names one model only.
-    role.addToPolicy(
-      new iam.PolicyStatement({
-        sid: `${tier}ModelAnyUsRegion`,
-        actions: ['bedrock:InvokeModel'],
-        resources: [`arn:${this.partition}:bedrock:*::foundation-model/${model}`],
-      }),
-    );
-    return profile.attrInferenceProfileArn;
-  }
-
   /** Every cdk-nag finding we accept, scoped to its construct, each with its reason. */
-  private acknowledgeFindings(f: { role: iam.Role; topic: sns.Topic; table: dynamodb.TableV2; logGroup: logs.LogGroup; costTags: boolean }): void {
-    const { role, topic, table, logGroup, costTags } = f;
+  private acknowledgeFindings(f: { role: iam.Role; topic: sns.Topic; logGroup: logs.LogGroup }): void {
+    const { role, topic, logGroup } = f;
     const ack = (scope: Construct, id: string, reason: string) => cdk.Validations.of(scope).acknowledge({ id, reason });
     const policy = role.node.findChild('DefaultPolicy');
     ack(
@@ -221,26 +200,11 @@ export class GatewayStack extends cdk.Stack {
       `AwsSolutions::AwsSolutions-IAM5[Resource::<${this.getLogicalId(logGroup.node.defaultChild as cdk.CfnElement)}.Arn>:log-stream:*]`,
       'Lambda names its log streams at runtime. The wildcard is limited to streams in this function\'s own log group.',
     );
-    if (costTags) {
-      // cdk-nag prints the partition as written in the template: a token or "aws".
-      const partition = cdk.Token.isUnresolved(this.partition) ? '<AWS::Partition>' : this.partition;
-      for (const t of Object.values(TIERS)) {
-        ack(
-          policy,
-          `AwsSolutions::AwsSolutions-IAM5[Resource::arn:${partition}:bedrock:*::foundation-model/${t.model}]`,
-          'The US geo profile routes to Regions that depend on the source Region, so the Region is a wildcard. The ARN names one model.',
-        );
-      }
-    }
     ack(
       topic,
       'AwsSolutions::AwsSolutions-SNS2',
       'The topic carries alarm state changes only, no user data. CloudWatch alarms cannot publish to a topic encrypted with the AWS managed SNS key.',
     );
-    ack(
-      table,
-      'AwsSolutions::AwsSolutions-DDB3',
-      'The table holds daily spend counters that expire within days. Losing them resets budgets; point-in-time recovery would cost more than it protects.',
-    );
+
   }
 }

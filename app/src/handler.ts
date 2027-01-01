@@ -28,10 +28,10 @@ export function defaultDeps(env: NodeJS.ProcessEnv = process.env): Deps {
   const config = loadConfig(env);
   // Clients pick up AWS_ENDPOINT_URL_DYNAMODB / _BEDROCK_RUNTIME, so tests point them at
   // local engines without a test-only code path here.
-  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  const doc = DynamoDBDocumentClient.from(new DynamoDBClient({ region: config.sourceRegion }));
   return {
     config,
-    bedrock: new BedrockRuntimeClient({ maxAttempts: 1 }),
+    bedrock: new BedrockRuntimeClient({ region: config.sourceRegion, maxAttempts: 1 }),
     budget: new BudgetStore(doc, config.tableName, config.dailyBudgetMicroUsd),
     systemPrompt: SYSTEM_PROMPT,
     log: (record) => console.log(JSON.stringify(record)),

@@ -68,7 +68,7 @@ test('a call is charged its real cost, not the reservation', async () => {
   const sent = bedrock.commandCalls(ConverseCommand)[0]!.args[0].input;
   expect(sent.modelId).toBe('global.anthropic.claude-haiku-5-5');
   expect(sent.inferenceConfig?.maxTokens).toBe(1024);
-  expect(sent.system?.at(-1)).toEqual({ cachePoint: { type: 'default' } });
+  expect(sent.system?.at(-1)).toEqual({ cachePoint: { type: 'default', ttl: '5m' } });
   expect(sent.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
 
   const metric = logs.find((l) => '_aws' in l);
@@ -96,7 +96,7 @@ test('a smart request the user cannot afford falls back to the fast model', asyn
 });
 
 test('a smart request that fits uses Sonnet 5.5 with low-effort thinking', async () => {
-  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 100, outputTokens: 900, cacheWriteInputTokens: 1400 }));
+  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 100, outputTokens: 900, cacheWriteInputTokens: 1400, cacheDetails: [{ ttl: '5m', inputTokens: 1400 }] }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'Plan a migration', task: 'planning' }));
   const body = JSON.parse(res.body);
@@ -133,7 +133,7 @@ test('an answer cut off at maxTokens is flagged, and still charged', async () =>
 
 test('concurrent calls through the handler never spend past the limit', async () => {
   // Every call uses its full allowance: the worst case for the budget.
-  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 2000, outputTokens: 1024, cacheWriteInputTokens: 1400 }));
+  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 2000, outputTokens: 1024, cacheWriteInputTokens: 1400, cacheDetails: [{ ttl: '5m', inputTokens: 1400 }] }));
   const limit = fastReserve * 5 + 7;
   const d = deps(limit);
   const handler = makeHandler(() => d);

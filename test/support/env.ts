@@ -1,9 +1,10 @@
 import type { GatewayConfig, ModelConfig } from '../../app/src/config';
-import { PRICES } from '../../app/src/pricing';
+import { PRICES, PRICING_SOURCE_REGION, PRICING_VERSION } from '../../app/src/pricing';
 
 export const fastModel: ModelConfig = {
   modelId: 'global.anthropic.claude-haiku-5-5',
   price: PRICES['claude-haiku-5-5-global'],
+  priceKey: 'claude-haiku-5-5-global',
   maxTokens: 1024,
   minCacheTokens: 512,
   thinking: 'off',
@@ -12,18 +13,22 @@ export const fastModel: ModelConfig = {
 export const smartModel: ModelConfig = {
   modelId: 'global.anthropic.claude-sonnet-5-5',
   price: PRICES['claude-sonnet-5-5-global'],
+  priceKey: 'claude-sonnet-5-5-global',
   maxTokens: 2048,
   minCacheTokens: 512,
   thinking: 'low',
 };
 
 export function testConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
-  return { tableName: 'unused', dailyBudgetMicroUsd: 500_000, models: { fast: fastModel, smart: smartModel }, ...overrides };
+  return { tableName: 'unused', sourceRegion: PRICING_SOURCE_REGION, pricingVersion: PRICING_VERSION, dailyBudgetMicroUsd: 500_000, models: { fast: fastModel, smart: smartModel }, ...overrides };
 }
 
 /** The environment the stack gives the function, for config and handler tests. */
 export const lambdaEnv: NodeJS.ProcessEnv = {
   TABLE_NAME: 'budgets',
+  AWS_REGION: PRICING_SOURCE_REGION,
+  AWS_DEFAULT_REGION: PRICING_SOURCE_REGION,
+  PRICING_VERSION,
   DAILY_BUDGET_MICRO_USD: '500000',
   FAST_MODEL_ID: 'global.anthropic.claude-haiku-5-5',
   FAST_PRICE_KEY: 'claude-haiku-5-5-global',

@@ -8,7 +8,7 @@ import {
 import { AdmissionUnknown, type BudgetStore, type Reservation } from './budget';
 import { MAX_PROMPT_CHARS, type GatewayConfig, type ModelConfig, type Tier } from './config';
 import { reservationMicroUsd, shouldCache } from './estimate';
-import { callRecord, rejectedRecord } from './metrics';
+import { accountingRecord, callRecord, rejectedRecord } from './metrics';
 import { costMicroUsd, type Usage } from './pricing';
 import { chooseTier, TASKS, type Task } from './router';
 
@@ -69,12 +69,14 @@ export function parseRequest(body: unknown): ChatRequest {
 /** Builds the Converse request: capped output, and a cache point after the system prompt. */
 export function buildConverseInput(model: ModelConfig, systemPrompt: string, prompt: string): ConverseCommandInput {
   const system: SystemContentBlock[] = [{ text: systemPrompt }];
-  if (shouldCache(model, systemPrompt)) system.push({ cachePoint: { type: 'default' } });
+  if (shouldCache(model, systemPrompt)) system.push({ cachePoint: { type: 'default', ttl: '5m' } });
   return {
     modelId: model.modelId,
     system,
     messages: [{ role: 'user', content: [{ text: prompt }] }],
     inferenceConfig: { maxTokens: model.maxTokens },
+    serviceTier: { type: 'default' },
+    performanceConfig: { latency: 'standard' },
     // Model-specific fields go here. Without them, both models think by default.
     additionalModelRequestFields:
       model.thinking === 'off'
@@ -96,6 +98,7 @@ function toUsage(raw: TokenUsage | undefined): Usage | undefined {
   const nonCacheTotal = raw.inputTokens + raw.outputTokens;
   const fullTotal = nonCacheTotal + read + write;
   if (!Number.isSafeInteger(fullTotal) || (raw.totalTokens !== nonCacheTotal && raw.totalTokens !== fullTotal)) return undefined;
+  if (write > 0 && !raw.cacheDetails?.length) return undefined;
   if (raw.cacheDetails !== undefined) {
     // The snapshot only covers five-minute writes. Refuse unknown TTLs or
     // inconsistent counts rather than calculating with an unsupported rate.
@@ -130,9 +133,12 @@ export async function handleChat(req: ChatRequest, deps: Deps): Promise<ChatResu
     const amount = reservationMicroUsd(model, systemPrompt, req.prompt, shouldCache(model, systemPrompt));
     let r: Reservation;
     try {
-      r = await budget.reserve(req.userId, amount);
+      r = await budget.reserve(req.userId, amount, {
+        sourceRegion: config.sourceRegion, pricingVersion: config.pricingVersion, modelId: model.modelId,
+        priceKey: model.priceKey, serviceTier: 'default', latency: 'standard', cacheWriteTtl: '5m',
+      });
     } catch (err) {
-      deps.log({ level: 'warn', msg: 'budget admission unresolved; no model call', userId: req.userId, tier: candidate,
+      deps.log({ ...accountingRecord('AccountingUnresolved', deps.now()), level: 'warn', msg: 'budget admission unresolved; no model call', userId: req.userId, tier: candidate,
         reservationId: err instanceof AdmissionUnknown ? err.reservation.id : undefined,
         day: err instanceof AdmissionUnknown ? err.reservation.day : undefined });
       return { status: 503, body: { error: 'budget_unavailable', message: 'Budget admission could not be confirmed.' } };
@@ -156,7 +162,7 @@ export async function handleChat(req: ChatRequest, deps: Deps): Promise<ChatResu
     // No response is not proof of no inference charge. Retain the receipt and hold.
     // Even service rejection errors are conservatively held in this demo: no billing
     // evidence is returned here. Do not retry Converse automatically.
-    deps.log({ level: 'warn', msg: 'converse outcome unresolved; reservation held',
+    deps.log({ ...accountingRecord('AccountingUnresolved', deps.now()), level: 'warn', msg: 'converse outcome unresolved; reservation held',
       name: (err as { name?: string } | null)?.name ?? 'unknown', userId: req.userId, tier,
       reservationId: reservation.id, day: reservation.day,
       requestId: (err as { $metadata?: { requestId?: string } } | null)?.$metadata?.requestId });
@@ -167,18 +173,24 @@ export async function handleChat(req: ChatRequest, deps: Deps): Promise<ChatResu
   }
 
   const usage = toUsage(out.usage);
-  if (!usage || (out.serviceTier && out.serviceTier.type !== 'default')
+  // The dated model does not price long-context input or unexpected output
+  // beyond the configured estimate. Retain the hold instead of undercounting.
+  if (!usage || usage.inputTokens + usage.cacheReadInputTokens + usage.cacheWriteInputTokens > 100_000
+      || usage.outputTokens > model.maxTokens || (out.serviceTier && out.serviceTier.type !== 'default')
       || (out.performanceConfig && out.performanceConfig.latency !== 'standard')) {
-    deps.log({ level: 'warn', msg: 'model usage or rate metadata unsupported; reservation held',
+    deps.log({ ...accountingRecord('AccountingUnresolved', deps.now()), level: 'warn', msg: 'model usage or rate metadata unsupported; reservation held',
       userId: req.userId, tier, reservationId: reservation.id, day: reservation.day, requestId: out.$metadata?.requestId });
-    return { status: 502, body: { error: 'usage_unknown', message: 'Cost cannot be established. Budget remains reserved.' } };
+    return { status: 502, body: { error: 'usage_unknown', message: 'Cost cannot be established. Budget remains reserved; do not automatically retry.' } };
   }
   const cost = costMicroUsd(model.price, usage);
+  if (cost > reservation.amount) {
+    deps.log({ ...accountingRecord('ReservationEstimateExceeded', deps.now()), reservationId: reservation.id, day: reservation.day, tier, costMicroUsd: cost, reservedMicroUsd: reservation.amount });
+  }
   let used: number;
   try {
     used = await budget.settle(req.userId, reservation, cost);
   } catch {
-    deps.log({ level: 'error', msg: 'settlement unresolved; reconcile receipt',
+    deps.log({ ...accountingRecord('AccountingUnresolved', deps.now()), level: 'error', msg: 'settlement unresolved; reconcile receipt',
       userId: req.userId, tier, reservationId: reservation.id, day: reservation.day, costMicroUsd: cost,
       requestId: out.$metadata?.requestId });
     return { status: 503, body: { error: 'settlement_unknown', message: 'Model ran, but accounting could not be confirmed. Do not automatically retry.' } };

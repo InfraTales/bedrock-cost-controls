@@ -3,8 +3,16 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { GetCommand, TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
-/** Keep each day's counter and operation receipts for a week after the day ends. */
-const KEEP_SECONDS = 7 * 24 * 60 * 60;
+/** Durable accounting provenance retained without automatic expiry. No prompts. */
+export interface PriceBasis {
+  sourceRegion: string;
+  pricingVersion: string;
+  priceKey: string;
+  modelId: string;
+  serviceTier: 'default';
+  latency: 'standard';
+  cacheWriteTtl: '5m';
+}
 
 export interface HeldReservation {
   ok: true;
@@ -24,10 +32,6 @@ export function dayKey(now: Date): string {
   return now.toISOString().slice(0, 10);
 }
 
-function expiresAt(day: string): number {
-  const endOfDay = Date.parse(`${day}T00:00:00Z`) / 1000 + 24 * 60 * 60;
-  return endOfDay + KEEP_SECONDS;
-}
 
 function cancellations(err: unknown) {
   return err instanceof TransactionCanceledException ? err.CancellationReasons : undefined;
@@ -67,13 +71,14 @@ export class BudgetStore {
     }
   }
 
-  async reserve(userId: string, amount: number): Promise<Reservation> {
+  async reserve(userId: string, amount: number, basis?: PriceBasis): Promise<Reservation> {
     if (!Number.isSafeInteger(amount) || amount <= 0) {
       throw new Error(`reservation must be a positive integer, got ${amount}`);
     }
     const ceiling = this.limitMicroUsd - amount;
     if (ceiling < 0) return { ok: false, reason: 'over_budget' };
-    const day = dayKey(this.now());
+    const now = this.now();
+    const day = dayKey(now);
     const r: HeldReservation = { ok: true, day, amount, id: randomUUID() };
 
     try {
@@ -83,13 +88,13 @@ export class BudgetStore {
           { Update: {
             TableName: this.tableName,
             Key: this.key(userId, day),
-            UpdateExpression: 'ADD used :amount SET expiresAt = if_not_exists(expiresAt, :expiresAt)',
+            UpdateExpression: 'ADD used :amount REMOVE expiresAt',
             ConditionExpression: 'attribute_not_exists(used) OR used <= :ceiling',
-            ExpressionAttributeValues: { ':amount': amount, ':ceiling': ceiling, ':expiresAt': expiresAt(day) },
+            ExpressionAttributeValues: { ':amount': amount, ':ceiling': ceiling },
           } },
           { Put: {
             TableName: this.tableName,
-            Item: { ...this.operationKey(userId, r), amount, day, state: 'HELD', expiresAt: expiresAt(day) },
+            Item: { ...this.operationKey(userId, r), amount, day, state: 'HELD', createdAt: now.toISOString(), ...(basis ? { basis } : {}) },
             ConditionExpression: 'attribute_not_exists(pk)',
           } },
         ],
@@ -122,14 +127,14 @@ export class BudgetStore {
           { Update: {
             TableName: this.tableName,
             Key: this.key(userId, reservation.day),
-            UpdateExpression: 'ADD used :delta',
+            UpdateExpression: 'ADD used :delta REMOVE expiresAt',
             ConditionExpression: 'attribute_exists(used) AND used >= :amount',
             ExpressionAttributeValues: { ':delta': delta, ':amount': reservation.amount },
           } },
           { Update: {
             TableName: this.tableName,
             Key: this.operationKey(userId, reservation),
-            UpdateExpression: 'SET #state = :settled, actual = :actual',
+            UpdateExpression: 'SET #state = :settled, actual = :actual REMOVE expiresAt',
             ConditionExpression: '#state = :held AND amount = :amount',
             ExpressionAttributeNames: { '#state': 'state' },
             ExpressionAttributeValues: { ':settled': 'SETTLED', ':held': 'HELD', ':actual': actual, ':amount': reservation.amount },

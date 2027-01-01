@@ -6,6 +6,10 @@
  * A neat property: dollars per million tokens is the same number as micro-dollars
  * per token. The budget counts micro-dollars (1 USD = 1,000,000).
  */
+// This is a historical offer-file identifier, not current-rate certification.
+export const PRICING_VERSION = '20261012084008';
+export const PRICING_SOURCE_REGION = 'us-east-1';
+
 export interface ModelPrice {
   input: number;
   output: number;
