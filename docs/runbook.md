@@ -28,11 +28,17 @@ aws dynamodb get-item --table-name <TableName output> \
   --key '{"pk":{"S":"USER#<id>"},"sk":{"S":"DAY#<yyyy-mm-dd>"}}'
 ```
 
-`used` is in micro-dollars and includes reservations for calls still running. To give one user more room today, lower `used` with an `update-item` that adds a negative number. Don't delete the item while calls are in flight, because their settle writes would then start a new counter below zero.
+`used` is in micro-dollars and includes reservations for calls still running. Do not edit the aggregate counter or delete receipts to grant capacity. Those actions break the accounting invariant. Inspect operation receipts for that user/day (sort key `OP#<day>#<reservationId>`), correlate provider usage and billed cost where possible, and use a reviewed transactional reconciliation tool that conditionally transitions only a HELD receipt and adjusts its original counter in the same write. No such operator tool is supplied in this sample. If evidence is missing, keep the hold and escalate. The sample favors a false refusal over an unproven refund.
 
-## Users report 503 "model_busy"
+## Users report model_outcome_unknown / usage_unknown / settlement_unknown
 
-Bedrock throttled the call, or the model wasn't ready. The gateway returned the user's reservation, so the user paid nothing for it. Check the `InvocationThrottles` metric in the `AWS/Bedrock` namespace. Callers should retry with backoff.
+A timeout, lost response or missing usage does not establish a nonbillable model invocation. In these cases the gateway does not automatically release or retry. Look in CloudWatch logs for the operation receipt ID, user and original day, and provider request ID if available. A HELD receipt may mean a failed call, a completed call whose result was lost, or an in-flight call; it is not itself billing evidence. SETTLED means one local modeled cost was applied, not an invoice confirmation. Do not automatically retry the operation. A deliberate new HTTP request obtains a new reservation.
+
+Use independent usage/billing evidence and a reviewed reconciliation workflow before adjusting a HELD receipt. If no conclusive per-call evidence is available, leave the hold unchanged. Counters and receipts expire after seven days; the UTC day reset does not eliminate AWS charges incurred earlier. Unknown outcomes are structured warning/error logs, not included in the existing success-only cost metric.
+
+## Upgrade from the previous counter-only implementation
+
+Do not route traffic to old and new writers concurrently. Stop/drain invocations using the previous version, preserve today's counters, inspect unresolved historical calls, deploy and smoke-test in staging, then cut over. An old writer can refund or settle without a receipt and defeat the new invariant; a newly deployed version cannot retroactively reconcile those calls. Do not roll back to the unsafe writer once the new protocol is taking traffic. Stop admissions instead until a compatible release is ready.
 
 ## The monthly budget email arrived
 

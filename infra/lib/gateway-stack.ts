@@ -69,7 +69,7 @@ export class GatewayStack extends cdk.Stack {
         resources: [`${logGroup.logGroupArn}:log-stream:*`],
       }),
     );
-    table.grant(role, 'dynamodb:UpdateItem', 'dynamodb:GetItem');
+    table.grant(role, 'dynamodb:UpdateItem', 'dynamodb:PutItem', 'dynamodb:GetItem');
 
     const env: Record<string, string> = {
       TABLE_NAME: table.tableName,

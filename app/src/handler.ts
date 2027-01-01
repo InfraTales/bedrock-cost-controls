@@ -31,7 +31,7 @@ export function defaultDeps(env: NodeJS.ProcessEnv = process.env): Deps {
   const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   return {
     config,
-    bedrock: new BedrockRuntimeClient({}),
+    bedrock: new BedrockRuntimeClient({ maxAttempts: 1 }),
     budget: new BudgetStore(doc, config.tableName, config.dailyBudgetMicroUsd),
     systemPrompt: SYSTEM_PROMPT,
     log: (record) => console.log(JSON.stringify(record)),

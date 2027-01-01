@@ -41,7 +41,7 @@ export interface Usage {
   cacheWriteInputTokens: number;
 }
 
-/** Cost of one call in micro-dollars, rounded up so the budget never undercounts. */
+/** Modeled cost of one call at snapshot prices, in micro-dollars, rounded up. */
 export function costMicroUsd(price: ModelPrice, usage: Usage): number {
   const raw =
     usage.inputTokens * price.input +

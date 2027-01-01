@@ -106,20 +106,20 @@ test('a smart request that fits uses Sonnet 5.5 with low-effort thinking', async
   expect(sent.additionalModelRequestFields).toEqual({ thinking: { type: 'adaptive' }, output_config: { effort: 'low' } });
 });
 
-test('a throttled call returns 503 and gives the whole reservation back', async () => {
+test('a throttled call returns 503 and retains the reservation', async () => {
   bedrock.on(ConverseCommand).rejects(Object.assign(new Error('slow down'), { name: 'ThrottlingException' }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
   expect(res.statusCode).toBe(503);
-  expect(await d.budget.usedToday('u1')).toBe(0);
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });
 
-test('any other model error returns 502 and gives the reservation back', async () => {
+test('any other model error returns 502 and retains the reservation', async () => {
   bedrock.on(ConverseCommand).rejects(Object.assign(new Error('bad'), { name: 'ValidationException' }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
   expect(res.statusCode).toBe(502);
-  expect(await d.budget.usedToday('u1')).toBe(0);
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });
 
 test('an answer cut off at maxTokens is flagged, and still charged', async () => {
@@ -154,4 +154,25 @@ test('the exported handler builds its clients from the environment', async () =>
   const res = await makeHandler(() => d)(post({ userId: 'u9', prompt: 'hello' }));
   expect(res.statusCode).toBe(200);
   expect(await new BudgetStore(doc, table, 500_000).usedToday('u9')).toBeGreaterThan(0);
+});
+
+test('a lost model response holds funds and does not start another call', async () => {
+  bedrock.on(ConverseCommand).rejects(Object.assign(new Error('response lost'), { name: 'TimeoutError' }));
+  const d = deps(fastReserve);
+  const handler = makeHandler(() => d);
+  const res = await handler(post({ userId: 'u1', prompt: 'How do I change a role?' }));
+  expect(res.statusCode).toBe(502);
+  expect(JSON.parse(res.body).error).toBe('model_outcome_unknown');
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
+  expect((await handler(post({ userId: 'u1', prompt: 'How do I change a role?' }))).statusCode).toBe(429);
+  expect(bedrock.commandCalls(ConverseCommand)).toHaveLength(1);
+});
+
+test('missing or malformed usage is not treated as zero cost', async () => {
+  bedrock.on(ConverseCommand).resolves({ ...reply({}), usage: undefined });
+  const d = deps(fastReserve);
+  const result = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
+  expect(result.statusCode).toBe(502);
+  expect(JSON.parse(result.body).error).toBe('usage_unknown');
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });

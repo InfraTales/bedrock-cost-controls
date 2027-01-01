@@ -21,7 +21,7 @@ async function item(userId: string, day: string) {
 
 test('a reservation that fits is recorded against today', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
-  await expect(store.reserve('u1', 400)).resolves.toEqual({ ok: true, day: '2026-10-16', amount: 400 });
+  await expect(store.reserve('u1', 400)).resolves.toEqual({ ok: true, day: '2026-10-16', amount: 400, id: expect.any(String) });
   expect(await store.usedToday('u1')).toBe(400);
 });
 
@@ -55,11 +55,12 @@ test('settling replaces the reservation with the real cost and returns the new t
   expect((await store.reserve('u1', 880)).ok).toBe(true);
 });
 
-test('release gives the whole reservation back', async () => {
+test('an explicitly known zero modeled cost settles the reservation once', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
   const r = await store.reserve('u1', 700);
   if (!r.ok) throw new Error('expected a reservation');
-  await store.release('u1', r);
+  await store.settle('u1', r, 0);
+  await store.settle('u1', r, 0);
   expect(await store.usedToday('u1')).toBe(0);
 });
 
@@ -94,13 +95,13 @@ test('each counter gets a TTL a week after its day ends, and keeps it on later w
   expect((await item('u1', '2026-10-16'))?.expiresAt).toBe(first);
 });
 
-test('a settle after someone deleted the counter still leaves a TTL on the item', async () => {
+test('settlement refuses to recreate a deleted counter with negative used', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
   const r = await store.reserve('u1', 500);
   if (!r.ok) throw new Error('expected a reservation');
   await doc.send(new DeleteCommand({ TableName: table, Key: { pk: 'USER#u1', sk: 'DAY#2026-10-16' } }));
-  await store.settle('u1', r, 100);
-  expect(await item('u1', '2026-10-16')).toEqual(expect.objectContaining({ used: -400, expiresAt: expect.any(Number) }));
+  await expect(store.settle('u1', r, 100)).rejects.toThrow();
+  expect(await item('u1', '2026-10-16')).toBeUndefined();
 });
 
 test('concurrent reservations never overspend: exactly as many succeed as fit', async () => {
@@ -132,4 +133,28 @@ test('rejects nonsense reservation amounts', async () => {
   const store = new BudgetStore(doc, table, 1000);
   await expect(store.reserve('u1', 0)).rejects.toThrow('positive integer');
   await expect(store.reserve('u1', 1.5)).rejects.toThrow('positive integer');
+});
+
+test('concurrent duplicate settlements alter the counter only once', async () => {
+  const store = new BudgetStore(doc, table, 2000, at('2026-10-16T09:00:00Z'));
+  const r = await store.reserve('u1', 700);
+  if (!r.ok) throw new Error('expected a reservation');
+  // Another held receipt makes a duplicate negative delta arithmetically possible.
+  await store.reserve('u1', 1000);
+  const results = await Promise.all([store.settle('u1', r, 120), store.settle('u1', r, 120)]);
+  expect(results).toEqual([1120, 1120]);
+  expect(await store.usedToday('u1')).toBe(1120);
+  await expect(store.settle('u1', r, 0)).rejects.toThrow();
+  expect(await store.usedToday('u1')).toBe(1120);
+});
+
+test('a settlement cannot target a different user or forged reservation', async () => {
+  const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
+  const r = await store.reserve('u1', 500);
+  if (!r.ok) throw new Error('expected a reservation');
+  await store.reserve('u2', 700);
+  await expect(store.settle('u2', r, 1)).rejects.toThrow();
+  await expect(store.settle('u1', {...r, amount: 400}, 0)).rejects.toThrow();
+  expect(await store.usedToday('u1')).toBe(500);
+  expect(await store.usedToday('u2')).toBe(700);
 });

@@ -25,7 +25,7 @@ Neither model is on the batch inference support list, and both model cards mark 
 
 The budget unit is the micro-dollar. A price in dollars per million tokens is the same number in micro-dollars per token, so a Sonnet 5.5 output token costs 10 micro-dollars. The default daily budget is 500,000 micro-dollars, which is $0.50 per user per day.
 
-Before each call the gateway reserves the most the call could cost:
+Before each call the gateway reserves a conservative estimate of one API attempt's modeled cost:
 
 ```text
 reservation = system prompt bytes x (cache write price if cached, else input price)
@@ -33,7 +33,7 @@ reservation = system prompt bytes x (cache write price if cached, else input pri
             + maxTokens x output price
 ```
 
-Counting one token per UTF-8 byte overestimates input on purpose. After the call, the gateway replaces the reservation with the real cost from `usage`: `inputTokens` (tokens not read from or written to the cache), `outputTokens`, `cacheReadInputTokens` and `cacheWriteInputTokens`, each at its own rate, rounded up to a whole micro-dollar.
+Counting one token per UTF-8 byte is a conservative heuristic, not proof of a provider-side upper bound. After the call, the gateway conditionally settles the receipt with the modeled cost from validated `usage`: `inputTokens` (tokens not read from or written to the cache), `outputTokens`, `cacheReadInputTokens` and `cacheWriteInputTokens`, each at its own rate, rounded up to a whole micro-dollar.
 
 For the prompt "How do I change a role?" with the shipped system prompt (5,296 bytes), the reservations are 1,177 micro-dollars on Haiku 5.5 and 33,766 on Sonnet 5.5. A $0.50 budget therefore holds at least 14 Sonnet 5.5 calls in flight at once, and many more calls over a day, because each settle gives most of the reservation back.
 
@@ -56,13 +56,15 @@ Routing moves the bill the most here, because Sonnet 5.5 output costs 20 times H
 | Item | Price | Note |
 |---|---|---|
 | Lambda (arm64) | $0.20 per million requests, $0.0000133334 per GB-second | Duration includes the time spent waiting for Bedrock. 1 million requests and 400,000 GB-seconds a month are always free |
-| DynamoDB on demand | $0.625 per million write request units | Two writes per call (reserve and settle): 1.2 million writes, about $0.75, at 600,000 calls |
+| DynamoDB on demand | $0.625 per million write request units | Two transactions per successful call with two item writes each. At ≤ 1 KB per item, transactional writes cost 2 WRUs each: 4.8 million WRUs, about $3.00, at 600,000 successful calls; add strongly consistent counter reads, failure handling, receipt storage and larger items as applicable. |
 | CloudWatch custom metrics | $0.30 per metric-month | Four metrics times two tiers, plus one: nine metrics. 10 metrics are always free |
 | CloudWatch alarm | $0.10 per standard alarm metric-month | The math alarm reads two metrics. 10 alarm metrics are always free |
 | AWS Budgets | Monitoring and email alerts are free | Only budgets with actions cost money |
 
-Model calls dominate the bill by orders of magnitude. At 600,000 calls a month, the gateway's own resources add a few dollars at most.
+Model calls dominate the bill by orders of magnitude. At 600,000 calls a month, the gateway overhead depends on actual duration, item sizes, reads, transactions and metrics; this is not a bound on the invoice.
 
 ## Guardrails, if you add them
 
 Amazon Bedrock Guardrails bill per text unit of up to 1,000 characters. Content filters and denied topics cost $0.15 per 1,000 text units each, and sensitive information filters cost $0.10. Every call a guardrail checks adds to the bill, so price it per call before you add one. The gateway doesn't use one.
+
+References for the revised budget protocol: [DynamoDB transactions](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_TransactWriteItems.html), [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/on-demand/), [AWS SDK retry configuration](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html), and [Converse request/response contract](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html).

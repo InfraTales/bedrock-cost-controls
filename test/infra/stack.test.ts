@@ -106,7 +106,7 @@ test('cost-tag mode creates tagged application inference profiles copied from th
 test('the role can update and read budget counters, and nothing else in DynamoDB', () => {
   const ddb = statements(global).filter((s) => JSON.stringify(s.Action).includes('dynamodb:'));
   expect(ddb).toHaveLength(1);
-  expect([ddb[0].Action].flat().sort()).toEqual(['dynamodb:GetItem', 'dynamodb:UpdateItem']);
+  expect([ddb[0].Action].flat().sort()).toEqual(['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem']);
 });
 
 test('the counter table is on-demand with TTL on expiresAt', () => {
