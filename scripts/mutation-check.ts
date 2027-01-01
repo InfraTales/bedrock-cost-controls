@@ -33,7 +33,7 @@ const mutants: Mutant[] = [
   },
   { name: 'ceiling ignores the request size', file: 'app/src/budget.ts', from: 'const ceiling = this.limitMicroUsd - amount;', to: 'const ceiling = this.limitMicroUsd;', int: [BUDGET_INT, GATEWAY_INT] },
   { name: '< instead of <= at the limit', file: 'app/src/budget.ts', from: 'used <= :ceiling', to: 'used < :ceiling', int: [BUDGET_INT] },
-  { name: 'settle against today, not the reservation day', file: 'app/src/budget.ts', from: 'Key: this.key(userId, reservation.day),', to: 'Key: this.key(userId, dayKey(this.now())),', int: [BUDGET_INT] },
+  { name: 'settle against today, not the reservation day', file: 'app/src/budget.ts', from: "Key: this.key(userId, reservation.day),\n            UpdateExpression: 'ADD used :delta'", to: "Key: this.key(userId, dayKey(this.now())),\n            UpdateExpression: 'ADD used :delta'", int: [BUDGET_INT] },
   { name: 'unsafe release when Bedrock fails', file: 'app/src/gateway.ts', from: '// No response is not proof of no inference charge.', to: 'await budget.settle(req.userId, reservation, 0); // No response is not proof of no inference charge.', int: [GATEWAY_INT] },
   { name: 'settlement receipt can be applied twice', file: 'app/src/budget.ts', from: "ConditionExpression: '#state = :held AND amount = :amount'", to: "ConditionExpression: '(#state = :held OR #state = :settled) AND amount = :amount'", int: [BUDGET_INT] },
   { name: 'cost rounds down', file: 'app/src/pricing.ts', from: 'return Math.ceil(Number(raw.toFixed(6)));', to: 'return Math.floor(Number(raw.toFixed(6)));', unit: ['test/unit/pricing.test.ts'] },
