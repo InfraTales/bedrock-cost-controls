@@ -45,7 +45,7 @@ test('the CDK-only advisory packages are not bundled into the Lambda artifact', 
   const meta = JSON.parse(fs.readFileSync(path.join(BUNDLE_DIR, '..', 'meta.json'), 'utf8')) as {
     inputs: Record<string, unknown>;
   };
-  const riskyBuildPackages = ['aws-cdk-lib', '@aws-cdk/cloud-assembly-schema', 'minimatch', 'semver'];
+  const riskyBuildPackages = ['aws-cdk-lib', '@aws-cdk/cloud-assembly-schema', 'minimatch', 'semver', 'cross-spawn', 'js-yaml'];
   for (const name of riskyBuildPackages) {
     expect(Object.keys(meta.inputs).some((input) => input.startsWith(`node_modules/${name}/`) ||
       input.includes(`/node_modules/${name}/`))).toBe(false);
