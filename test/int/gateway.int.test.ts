@@ -44,10 +44,11 @@ function post(body: unknown): UrlEvent {
 }
 
 function reply(usage: Partial<NonNullable<ConverseCommandOutput['usage']>>, stopReason = 'end_turn'): Partial<ConverseCommandOutput> {
+  const tokens = { inputTokens: 40, outputTokens: 60, ...usage };
   return {
     output: { message: { role: 'assistant', content: [{ text: 'Go to Settings, then Members.' }] } },
     stopReason: stopReason as ConverseCommandOutput['stopReason'],
-    usage: { inputTokens: 40, outputTokens: 60, totalTokens: 100, ...usage },
+    usage: { ...tokens, totalTokens: tokens.totalTokens ?? (tokens.inputTokens ?? 0) + (tokens.outputTokens ?? 0) + (tokens.cacheReadInputTokens ?? 0) + (tokens.cacheWriteInputTokens ?? 0) },
   };
 }
 

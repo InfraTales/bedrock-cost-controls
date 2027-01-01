@@ -1,4 +1,4 @@
-import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { BedrockRuntimeClient, ConverseCommand, type ConverseCommandOutput } from '@aws-sdk/client-bedrock-runtime';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -63,4 +63,18 @@ test('production dependency factory selects one SDK attempt explicitly', async (
   const real = defaultDeps({ ...process.env, ...lambdaEnv });
   expect(await (real.bedrock as BedrockRuntimeClient).config.maxAttempts()).toBe(1);
   (real.bedrock as BedrockRuntimeClient).destroy();
+});
+
+test.each([
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: undefined } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 2 } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4, cacheDetails: [{ ttl: '1h', inputTokens: 4 }] } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 12, cacheWriteInputTokens: 4, cacheDetails: [{ ttl: '5m', inputTokens: 3 }] } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 }, serviceTier: { type: 'priority' } },
+  { usage: { inputTokens: 4, outputTokens: 4, totalTokens: 8 }, performanceConfig: { latency: 'optimized' } },
+] satisfies Partial<ConverseCommandOutput>[])('ambiguous token or rate evidence is held: %j', async (response) => {
+  mockDdb.on(TransactWriteCommand).resolves({});
+  mockBedrock.on(ConverseCommand).resolves(response);
+  expect(await handleChat(request, deps())).toMatchObject({ status: 502, body: { error: 'usage_unknown' } });
+  expect(mockDdb.commandCalls(TransactWriteCommand)).toHaveLength(1);
 });

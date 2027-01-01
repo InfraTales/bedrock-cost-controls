@@ -3,6 +3,7 @@ import {
   type BedrockRuntimeClient,
   type ConverseCommandInput,
   type SystemContentBlock,
+  type TokenUsage,
 } from '@aws-sdk/client-bedrock-runtime';
 import { AdmissionUnknown, type BudgetStore, type Reservation } from './budget';
 import { MAX_PROMPT_CHARS, type GatewayConfig, type ModelConfig, type Tier } from './config';
@@ -82,16 +83,31 @@ export function buildConverseInput(model: ModelConfig, systemPrompt: string, pro
   };
 }
 
-function toUsage(raw: { inputTokens?: number; outputTokens?: number; cacheReadInputTokens?: number; cacheWriteInputTokens?: number } | undefined): Usage | undefined {
+function toUsage(raw: TokenUsage | undefined): Usage | undefined {
   // Missing mandatory counters or invalid supplied counts are not zero-cost evidence.
-  if (!raw || raw.inputTokens === undefined || raw.outputTokens === undefined) return undefined;
-  const values = [raw.inputTokens, raw.outputTokens, raw.cacheReadInputTokens ?? 0, raw.cacheWriteInputTokens ?? 0];
+  if (!raw || raw.inputTokens === undefined || raw.outputTokens === undefined || raw.totalTokens === undefined) return undefined;
+  const read = raw.cacheReadInputTokens ?? 0;
+  const write = raw.cacheWriteInputTokens ?? 0;
+  const values = [raw.inputTokens, raw.outputTokens, raw.totalTokens, read, write];
   if (values.some((n) => !Number.isSafeInteger(n) || n < 0)) return undefined;
+  // Reject impossible totals. Do not use totalTokens as a billing counter: the
+  // separate cache fields establish the modeled prices. The two permitted sums
+  // accommodate whether totalTokens includes the cache counts in the model response.
+  const nonCacheTotal = raw.inputTokens + raw.outputTokens;
+  const fullTotal = nonCacheTotal + read + write;
+  if (!Number.isSafeInteger(fullTotal) || (raw.totalTokens !== nonCacheTotal && raw.totalTokens !== fullTotal)) return undefined;
+  if (raw.cacheDetails !== undefined) {
+    // The snapshot only covers five-minute writes. Refuse unknown TTLs or
+    // inconsistent counts rather than calculating with an unsupported rate.
+    if (raw.cacheDetails.some((d) => d.ttl !== '5m' || d.inputTokens === undefined
+      || !Number.isSafeInteger(d.inputTokens) || d.inputTokens < 0)) return undefined;
+    if (raw.cacheDetails.reduce((sum, d) => sum + (d.inputTokens ?? 0), 0) !== write) return undefined;
+  }
   return {
-    inputTokens: raw?.inputTokens ?? 0,
-    outputTokens: raw?.outputTokens ?? 0,
-    cacheReadInputTokens: raw?.cacheReadInputTokens ?? 0,
-    cacheWriteInputTokens: raw?.cacheWriteInputTokens ?? 0,
+    inputTokens: raw.inputTokens,
+    outputTokens: raw.outputTokens,
+    cacheReadInputTokens: read,
+    cacheWriteInputTokens: write,
   };
 }
 
@@ -151,8 +167,9 @@ export async function handleChat(req: ChatRequest, deps: Deps): Promise<ChatResu
   }
 
   const usage = toUsage(out.usage);
-  if (!usage) {
-    deps.log({ level: 'warn', msg: 'model usage missing or invalid; reservation held',
+  if (!usage || (out.serviceTier && out.serviceTier.type !== 'default')
+      || (out.performanceConfig && out.performanceConfig.latency !== 'standard')) {
+    deps.log({ level: 'warn', msg: 'model usage or rate metadata unsupported; reservation held',
       userId: req.userId, tier, reservationId: reservation.id, day: reservation.day, requestId: out.$metadata?.requestId });
     return { status: 502, body: { error: 'usage_unknown', message: 'Cost cannot be established. Budget remains reserved.' } };
   }
