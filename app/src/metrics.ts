@@ -57,3 +57,15 @@ export function rejectedRecord(input: { userId: string; tier: Tier; now: Date })
     tier: input.tier,
   };
 }
+
+/** Low-cardinality incident signal; counts events, not unresolved inventory/age. */
+export function accountingRecord(
+  name: 'AccountingUnresolved' | 'ReservationEstimateExceeded', now: Date,
+): Record<string, unknown> {
+  return {
+    _aws: { Timestamp: now.getTime(), CloudWatchMetrics: [
+      { Namespace: NAMESPACE, Dimensions: [[]], Metrics: [{ Name: name, Unit: 'Count' }] },
+    ] },
+    [name]: 1,
+  };
+}

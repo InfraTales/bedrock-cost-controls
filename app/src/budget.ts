@@ -1,31 +1,46 @@
-import { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
-import { GetCommand, UpdateCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { TransactionCanceledException } from '@aws-sdk/client-dynamodb';
+import { GetCommand, TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
-/** Keep each day's counter for a week after the day ends, then let TTL delete it. */
-const KEEP_SECONDS = 7 * 24 * 60 * 60;
+/** Durable accounting provenance retained without automatic expiry. No prompts. */
+export interface PriceBasis {
+  sourceRegion: string;
+  pricingVersion: string;
+  priceKey: string;
+  modelId: string;
+  serviceTier: 'default';
+  latency: 'standard';
+  cacheWriteTtl: '5m';
+}
 
-export type Reservation =
-  | { ok: true; day: string; amount: number }
-  | { ok: false; reason: 'over_budget' };
+export interface HeldReservation {
+  ok: true;
+  day: string;
+  amount: number;
+  id: string;
+}
+export type Reservation = HeldReservation | { ok: false; reason: 'over_budget' };
 
-/** UTC calendar day, e.g. "2026-10-16". Every user's budget resets at 00:00 UTC. */
+export class AdmissionUnknown extends Error {
+  constructor(readonly reservation: HeldReservation, cause: unknown) {
+    super('budget transaction acknowledgement unavailable', { cause });
+  }
+}
+
 export function dayKey(now: Date): string {
   return now.toISOString().slice(0, 10);
 }
 
-function expiresAt(day: string): number {
-  const endOfDay = Date.parse(`${day}T00:00:00Z`) / 1000 + 24 * 60 * 60;
-  return endOfDay + KEEP_SECONDS;
+
+function cancellations(err: unknown) {
+  return err instanceof TransactionCanceledException ? err.CancellationReasons : undefined;
 }
 
 /**
- * One item per user per day holds `used`, in micro-dollars. It covers money already
- * spent plus money reserved by calls still in flight.
- *
- * DynamoDB condition expressions can compare but can't add, so "used + amount <= limit"
- * isn't valid. We move the arithmetic to our side: the write succeeds only while
- * used <= limit - amount. DynamoDB checks and applies it as one atomic step, so
- * concurrent requests can't both squeeze past the limit.
+ * A daily counter contains settled modeled costs plus outstanding reservations.
+ * Each increment and operation receipt are written atomically. The receipt's
+ * state fences the subsequent settlement, including after an ambiguous response.
  */
 export class BudgetStore {
   constructor(
@@ -39,66 +54,113 @@ export class BudgetStore {
     return { pk: `USER#${userId}`, sk: `DAY#${day}` };
   }
 
-  /** Claim `amount` before calling the model. Fails when it would cross the limit. */
-  async reserve(userId: string, amount: number): Promise<Reservation> {
+  private operationKey(userId: string, reservation: HeldReservation) {
+    return { pk: `USER#${userId}`, sk: `OP#${reservation.day}#${reservation.id}` };
+  }
+
+  /** Retry only an explicit transaction conflict, never an unclassified error. */
+  private async transact(command: TransactWriteCommand): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.doc.send(command);
+        return;
+      } catch (err) {
+        if (attempt >= 8 || !cancellations(err)?.some((reason) => reason.Code === 'TransactionConflict')) throw err;
+        await sleep(Math.random() * Math.min(200, 2 ** attempt * 5));
+      }
+    }
+  }
+
+  async reserve(userId: string, amount: number, basis?: PriceBasis): Promise<Reservation> {
     if (!Number.isSafeInteger(amount) || amount <= 0) {
       throw new Error(`reservation must be a positive integer, got ${amount}`);
     }
     const ceiling = this.limitMicroUsd - amount;
     if (ceiling < 0) return { ok: false, reason: 'over_budget' };
+    const now = this.now();
+    const day = dayKey(now);
+    const r: HeldReservation = { ok: true, day, amount, id: randomUUID() };
 
-    const day = dayKey(this.now());
     try {
-      await this.doc.send(
-        new UpdateCommand({
-          TableName: this.tableName,
-          Key: this.key(userId, day),
-          UpdateExpression: 'ADD used :amount SET expiresAt = if_not_exists(expiresAt, :expiresAt)',
-          ConditionExpression: 'attribute_not_exists(used) OR used <= :ceiling',
-          ExpressionAttributeValues: { ':amount': amount, ':ceiling': ceiling, ':expiresAt': expiresAt(day) },
-        }),
-      );
-      return { ok: true, day, amount };
+      await this.transact(new TransactWriteCommand({
+        ClientRequestToken: r.id,
+        TransactItems: [
+          { Update: {
+            TableName: this.tableName,
+            Key: this.key(userId, day),
+            UpdateExpression: 'ADD used :amount REMOVE expiresAt',
+            ConditionExpression: 'attribute_not_exists(used) OR used <= :ceiling',
+            ExpressionAttributeValues: { ':amount': amount, ':ceiling': ceiling },
+          } },
+          { Put: {
+            TableName: this.tableName,
+            Item: { ...this.operationKey(userId, r), amount, day, state: 'HELD', createdAt: now.toISOString(), ...(basis ? { basis } : {}) },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          } },
+        ],
+      }));
+      return r;
     } catch (err) {
-      if (err instanceof ConditionalCheckFailedException) return { ok: false, reason: 'over_budget' };
-      throw err;
+      // Only a definitive budget condition failure permits trying a cheaper tier.
+      // On ambiguous acknowledgement, the transaction may have committed; do not call Bedrock.
+      const reasons = cancellations(err);
+      if (reasons?.[0]?.Code === 'ConditionalCheckFailed'
+          && reasons[1]?.Code === 'None') {
+        return { ok: false, reason: 'over_budget' };
+      }
+      throw new AdmissionUnknown(r, err);
     }
   }
 
   /**
-   * Replace the reservation with the real cost. Uses the day the reservation was
-   * made on, not today: a call reserved at 23:59:59 UTC and finished after midnight
-   * must correct yesterday's counter. Returns the new total for that day.
+   * Replace exactly one reservation with its validated modeled cost. The operation
+   * receipt and counter transition together; a replay with the same cost is harmless.
+   * A different amount, missing receipt or missing/undersized counter is not refunded.
    */
-  async settle(userId: string, reservation: { day: string; amount: number }, actual: number): Promise<number> {
+  async settle(userId: string, reservation: HeldReservation, actual: number): Promise<number> {
+    if (!Number.isSafeInteger(actual) || actual < 0) throw new Error('actual cost must be a non-negative safe integer');
     const delta = actual - reservation.amount;
-    const out = await this.doc.send(
-      new UpdateCommand({
-        TableName: this.tableName,
-        Key: this.key(userId, reservation.day),
-        // SET expiresAt too, in case someone deleted the item while this call was running.
-        UpdateExpression: 'ADD used :delta SET expiresAt = if_not_exists(expiresAt, :expiresAt)',
-        ExpressionAttributeValues: { ':delta': delta, ':expiresAt': expiresAt(reservation.day) },
-        ReturnValues: 'UPDATED_NEW',
-      }),
-    );
-    return Number(out.Attributes?.used ?? 0);
+    try {
+      await this.transact(new TransactWriteCommand({
+        ClientRequestToken: randomUUID(),
+        TransactItems: [
+          { Update: {
+            TableName: this.tableName,
+            Key: this.key(userId, reservation.day),
+            UpdateExpression: 'ADD used :delta REMOVE expiresAt',
+            ConditionExpression: 'attribute_exists(used) AND used >= :amount',
+            ExpressionAttributeValues: { ':delta': delta, ':amount': reservation.amount },
+          } },
+          { Update: {
+            TableName: this.tableName,
+            Key: this.operationKey(userId, reservation),
+            UpdateExpression: 'SET #state = :settled, actual = :actual REMOVE expiresAt',
+            ConditionExpression: '#state = :held AND amount = :amount',
+            ExpressionAttributeNames: { '#state': 'state' },
+            ExpressionAttributeValues: { ':settled': 'SETTLED', ':held': 'HELD', ':actual': actual, ':amount': reservation.amount },
+          } },
+        ],
+      }));
+    } catch (err) {
+      // A successful commit can lose its acknowledgement. Only accept an identical
+      // durable receipt read consistently; other failures must remain fail-closed.
+      const { Item } = await this.doc.send(new GetCommand({
+        TableName: this.tableName, Key: this.operationKey(userId, reservation), ConsistentRead: true,
+      }));
+      if (Item?.state !== 'SETTLED' || Item.amount !== reservation.amount || Item.actual !== actual) throw err;
+    }
+    const { Item } = await this.doc.send(new GetCommand({
+      TableName: this.tableName, Key: this.key(userId, reservation.day), ConsistentRead: true,
+    }));
+    if (!Number.isSafeInteger(Item?.used) || Item!.used < 0) throw new Error('budget counter missing or invalid');
+    return Number(Item!.used);
   }
 
-  /** Give the whole reservation back, for a call that failed before Bedrock billed it. */
-  async release(userId: string, reservation: { day: string; amount: number }): Promise<void> {
-    await this.settle(userId, reservation, 0);
-  }
-
-  /** Micro-dollars used today, including reservations in flight. */
+  /** Micro-dollars used today, including unresolved reservations. */
   async usedToday(userId: string): Promise<number> {
-    const out = await this.doc.send(
-      new GetCommand({
-        TableName: this.tableName,
-        Key: this.key(userId, dayKey(this.now())),
-        ConsistentRead: true,
-      }),
-    );
+    const out = await this.doc.send(new GetCommand({
+      TableName: this.tableName, Key: this.key(userId, dayKey(this.now())), ConsistentRead: true,
+    }));
     return Number(out.Item?.used ?? 0);
   }
 

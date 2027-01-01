@@ -1,10 +1,9 @@
 import type { ModelConfig } from './config';
 
 /**
- * A deliberate overestimate of the tokens in a string: one token per UTF-8 byte.
- * Real tokenizers pack several bytes into most tokens, so the reservation is too
- * high, and the settle step gives the difference back once Bedrock reports the
- * real count. Too high is the safe direction for a budget.
+ * A conservative heuristic for tokens in a string: one token per UTF-8 byte.
+ * It deliberately estimates high for typical text, but does not prove a maximum
+ * provider-side token count (e.g. formatting overhead).
  */
 export function tokensHigh(text: string): number {
   return Buffer.byteLength(text, 'utf8');
@@ -24,7 +23,7 @@ export function shouldCache(model: ModelConfig, systemPrompt: string): boolean {
 }
 
 /**
- * The most one call can cost, in micro-dollars. Output is capped exactly by
+ * Estimated one-attempt modeled cost in micro-dollars. Output is capped by
  * maxTokens. Input uses the overestimate, priced as a cache write when the
  * system prompt is cached, because a cache write costs more than plain input.
  */

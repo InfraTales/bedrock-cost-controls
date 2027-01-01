@@ -27,7 +27,9 @@ describe('buildConverseInput', () => {
   test('caps output and adds a cache point after a long system prompt', () => {
     const input = buildConverseInput(smartModel, SYSTEM_PROMPT, 'hi');
     expect(input.inferenceConfig).toEqual({ maxTokens: 2048 });
-    expect(input.system).toEqual([{ text: SYSTEM_PROMPT }, { cachePoint: { type: 'default' } }]);
+    expect(input.serviceTier).toEqual({ type: 'default' });
+    expect(input.performanceConfig).toEqual({ latency: 'standard' });
+    expect(input.system).toEqual([{ text: SYSTEM_PROMPT }, { cachePoint: { type: 'default', ttl: '5m' } }]);
     expect(input.messages).toEqual([{ role: 'user', content: [{ text: 'hi' }] }]);
   });
 

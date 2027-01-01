@@ -1,4 +1,4 @@
-import { DeleteCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { DeleteCommand, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { BudgetStore, dayKey } from '../../app/src/budget';
 import { createTable, dropTable, localDynamo } from '../support/ddb';
 
@@ -21,7 +21,7 @@ async function item(userId: string, day: string) {
 
 test('a reservation that fits is recorded against today', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
-  await expect(store.reserve('u1', 400)).resolves.toEqual({ ok: true, day: '2026-10-16', amount: 400 });
+  await expect(store.reserve('u1', 400)).resolves.toEqual({ ok: true, day: '2026-10-16', amount: 400, id: expect.any(String) });
   expect(await store.usedToday('u1')).toBe(400);
 });
 
@@ -55,11 +55,12 @@ test('settling replaces the reservation with the real cost and returns the new t
   expect((await store.reserve('u1', 880)).ok).toBe(true);
 });
 
-test('release gives the whole reservation back', async () => {
+test('an explicitly known zero modeled cost settles the reservation once', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
   const r = await store.reserve('u1', 700);
   if (!r.ok) throw new Error('expected a reservation');
-  await store.release('u1', r);
+  await store.settle('u1', r, 0);
+  await store.settle('u1', r, 0);
   expect(await store.usedToday('u1')).toBe(0);
 });
 
@@ -85,22 +86,46 @@ test('a call that crosses midnight settles against the day it was reserved on', 
   expect(await store.usedToday('u1')).toBe(0);
 });
 
-test('each counter gets a TTL a week after its day ends, and keeps it on later writes', async () => {
+test('counter and HELD receipts have no expiry; active legacy TTL is removed', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
-  await store.reserve('u1', 10);
-  const first = (await item('u1', '2026-10-16'))?.expiresAt;
-  expect(first).toBe(Date.parse('2026-10-17T00:00:00Z') / 1000 + 7 * 24 * 3600);
-  await store.reserve('u1', 10);
-  expect((await item('u1', '2026-10-16'))?.expiresAt).toBe(first);
+  await doc.send(new UpdateCommand({ TableName: table, Key: { pk: 'USER#u1', sk: 'DAY#2026-10-16' },
+    UpdateExpression: 'SET used = :n, expiresAt = :ttl',
+    ExpressionAttributeValues: { ':n': 100, ':ttl': 1 } }));
+  const r = await store.reserve('u1', 10, {
+    sourceRegion: 'us-east-1', pricingVersion: '20261012084008', priceKey: 'claude-haiku-5-5-global',
+    modelId: 'global.anthropic.claude-haiku-5-5', serviceTier: 'default', latency: 'standard', cacheWriteTtl: '5m',
+  });
+  if (!r.ok) throw new Error('expected receipt');
+  expect(await item('u1', r.day)).not.toHaveProperty('expiresAt');
+  const key = { pk: 'USER#u1', sk: `OP#${r.day}#${r.id}` };
+  const held = (await doc.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }))).Item;
+  expect(held).toMatchObject({ state: 'HELD', createdAt: '2026-10-16T09:00:00.000Z',
+    basis: { pricingVersion: '20261012084008', modelId: 'global.anthropic.claude-haiku-5-5' } });
+  expect(held).not.toHaveProperty('expiresAt');
+  await doc.send(new UpdateCommand({ TableName: table, Key: key, UpdateExpression: 'SET expiresAt = :ttl', ExpressionAttributeValues: { ':ttl': 1 } }));
+  await store.settle('u1', r, 1);
+  const settled = (await doc.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }))).Item;
+  expect(settled).toMatchObject({ state: 'SETTLED', actual: 1 });
+  expect(settled).not.toHaveProperty('expiresAt');
 });
 
-test('a settle after someone deleted the counter still leaves a TTL on the item', async () => {
+test('a held operation remains recoverable against its original counter after the old seven-day window', async () => {
+  let now = new Date('2026-10-16T09:00:00Z');
+  const store = new BudgetStore(doc, table, 1000, () => now);
+  const r = await store.reserve('u1', 400);
+  if (!r.ok) throw new Error('expected receipt');
+  now = new Date('2026-11-16T09:00:00Z');
+  await expect(store.settle('u1', r, 100)).resolves.toBe(100);
+  expect(await store.usedToday('u1')).toBe(0);
+});
+
+test('settlement refuses to recreate a deleted counter with negative used', async () => {
   const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
   const r = await store.reserve('u1', 500);
   if (!r.ok) throw new Error('expected a reservation');
   await doc.send(new DeleteCommand({ TableName: table, Key: { pk: 'USER#u1', sk: 'DAY#2026-10-16' } }));
-  await store.settle('u1', r, 100);
-  expect(await item('u1', '2026-10-16')).toEqual(expect.objectContaining({ used: -400, expiresAt: expect.any(Number) }));
+  await expect(store.settle('u1', r, 100)).rejects.toThrow();
+  expect(await item('u1', '2026-10-16')).toBeUndefined();
 });
 
 test('concurrent reservations never overspend: exactly as many succeed as fit', async () => {
@@ -132,4 +157,28 @@ test('rejects nonsense reservation amounts', async () => {
   const store = new BudgetStore(doc, table, 1000);
   await expect(store.reserve('u1', 0)).rejects.toThrow('positive integer');
   await expect(store.reserve('u1', 1.5)).rejects.toThrow('positive integer');
+});
+
+test('concurrent duplicate settlements alter the counter only once', async () => {
+  const store = new BudgetStore(doc, table, 2000, at('2026-10-16T09:00:00Z'));
+  const r = await store.reserve('u1', 700);
+  if (!r.ok) throw new Error('expected a reservation');
+  // Another held receipt makes a duplicate negative delta arithmetically possible.
+  await store.reserve('u1', 1000);
+  const results = await Promise.all([store.settle('u1', r, 120), store.settle('u1', r, 120)]);
+  expect(results).toEqual([1120, 1120]);
+  expect(await store.usedToday('u1')).toBe(1120);
+  await expect(store.settle('u1', r, 0)).rejects.toThrow();
+  expect(await store.usedToday('u1')).toBe(1120);
+});
+
+test('a settlement cannot target a different user or forged reservation', async () => {
+  const store = new BudgetStore(doc, table, 1000, at('2026-10-16T09:00:00Z'));
+  const r = await store.reserve('u1', 500);
+  if (!r.ok) throw new Error('expected a reservation');
+  await store.reserve('u2', 700);
+  await expect(store.settle('u2', r, 1)).rejects.toThrow();
+  await expect(store.settle('u1', {...r, amount: 400}, 0)).rejects.toThrow();
+  expect(await store.usedToday('u1')).toBe(500);
+  expect(await store.usedToday('u2')).toBe(700);
 });

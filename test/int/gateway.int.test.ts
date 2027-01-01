@@ -44,10 +44,11 @@ function post(body: unknown): UrlEvent {
 }
 
 function reply(usage: Partial<NonNullable<ConverseCommandOutput['usage']>>, stopReason = 'end_turn'): Partial<ConverseCommandOutput> {
+  const tokens = { inputTokens: 40, outputTokens: 60, ...usage };
   return {
     output: { message: { role: 'assistant', content: [{ text: 'Go to Settings, then Members.' }] } },
     stopReason: stopReason as ConverseCommandOutput['stopReason'],
-    usage: { inputTokens: 40, outputTokens: 60, totalTokens: 100, ...usage },
+    usage: { ...tokens, totalTokens: tokens.totalTokens ?? (tokens.inputTokens ?? 0) + (tokens.outputTokens ?? 0) + (tokens.cacheReadInputTokens ?? 0) + (tokens.cacheWriteInputTokens ?? 0) },
   };
 }
 
@@ -67,7 +68,7 @@ test('a call is charged its real cost, not the reservation', async () => {
   const sent = bedrock.commandCalls(ConverseCommand)[0]!.args[0].input;
   expect(sent.modelId).toBe('global.anthropic.claude-haiku-5-5');
   expect(sent.inferenceConfig?.maxTokens).toBe(1024);
-  expect(sent.system?.at(-1)).toEqual({ cachePoint: { type: 'default' } });
+  expect(sent.system?.at(-1)).toEqual({ cachePoint: { type: 'default', ttl: '5m' } });
   expect(sent.additionalModelRequestFields).toEqual({ thinking: { type: 'disabled' } });
 
   const metric = logs.find((l) => '_aws' in l);
@@ -95,7 +96,7 @@ test('a smart request the user cannot afford falls back to the fast model', asyn
 });
 
 test('a smart request that fits uses Sonnet 5.5 with low-effort thinking', async () => {
-  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 100, outputTokens: 900, cacheWriteInputTokens: 1400 }));
+  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 100, outputTokens: 900, cacheWriteInputTokens: 1400, cacheDetails: [{ ttl: '5m', inputTokens: 1400 }] }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'Plan a migration', task: 'planning' }));
   const body = JSON.parse(res.body);
@@ -106,20 +107,20 @@ test('a smart request that fits uses Sonnet 5.5 with low-effort thinking', async
   expect(sent.additionalModelRequestFields).toEqual({ thinking: { type: 'adaptive' }, output_config: { effort: 'low' } });
 });
 
-test('a throttled call returns 503 and gives the whole reservation back', async () => {
+test('a throttled call returns 503 and retains the reservation', async () => {
   bedrock.on(ConverseCommand).rejects(Object.assign(new Error('slow down'), { name: 'ThrottlingException' }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
   expect(res.statusCode).toBe(503);
-  expect(await d.budget.usedToday('u1')).toBe(0);
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });
 
-test('any other model error returns 502 and gives the reservation back', async () => {
+test('any other model error returns 502 and retains the reservation', async () => {
   bedrock.on(ConverseCommand).rejects(Object.assign(new Error('bad'), { name: 'ValidationException' }));
   const d = deps(500_000);
   const res = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
   expect(res.statusCode).toBe(502);
-  expect(await d.budget.usedToday('u1')).toBe(0);
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });
 
 test('an answer cut off at maxTokens is flagged, and still charged', async () => {
@@ -132,7 +133,7 @@ test('an answer cut off at maxTokens is flagged, and still charged', async () =>
 
 test('concurrent calls through the handler never spend past the limit', async () => {
   // Every call uses its full allowance: the worst case for the budget.
-  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 2000, outputTokens: 1024, cacheWriteInputTokens: 1400 }));
+  bedrock.on(ConverseCommand).resolves(reply({ inputTokens: 2000, outputTokens: 1024, cacheWriteInputTokens: 1400, cacheDetails: [{ ttl: '5m', inputTokens: 1400 }] }));
   const limit = fastReserve * 5 + 7;
   const d = deps(limit);
   const handler = makeHandler(() => d);
@@ -154,4 +155,25 @@ test('the exported handler builds its clients from the environment', async () =>
   const res = await makeHandler(() => d)(post({ userId: 'u9', prompt: 'hello' }));
   expect(res.statusCode).toBe(200);
   expect(await new BudgetStore(doc, table, 500_000).usedToday('u9')).toBeGreaterThan(0);
+});
+
+test('a lost model response holds funds and does not start another call', async () => {
+  bedrock.on(ConverseCommand).rejects(Object.assign(new Error('response lost'), { name: 'TimeoutError' }));
+  const d = deps(fastReserve);
+  const handler = makeHandler(() => d);
+  const res = await handler(post({ userId: 'u1', prompt: 'How do I change a role?' }));
+  expect(res.statusCode).toBe(502);
+  expect(JSON.parse(res.body).error).toBe('model_outcome_unknown');
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
+  expect((await handler(post({ userId: 'u1', prompt: 'How do I change a role?' }))).statusCode).toBe(429);
+  expect(bedrock.commandCalls(ConverseCommand)).toHaveLength(1);
+});
+
+test('missing or malformed usage is not treated as zero cost', async () => {
+  bedrock.on(ConverseCommand).resolves({ ...reply({}), usage: undefined });
+  const d = deps(fastReserve);
+  const result = await makeHandler(() => d)(post({ userId: 'u1', prompt: 'How do I change a role?' }));
+  expect(result.statusCode).toBe(502);
+  expect(JSON.parse(result.body).error).toBe('usage_unknown');
+  expect(await d.budget.usedToday('u1')).toBe(fastReserve);
 });

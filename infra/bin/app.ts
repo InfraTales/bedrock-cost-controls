@@ -5,7 +5,7 @@ import { GatewayStack } from '../lib/gateway-stack';
 
 const app = new cdk.App();
 
-// cdk deploy -c alertEmail=you@example.com [-c costTags=true]
+// Deploy only in us-east-1 after the approval/migration gate. Legacy costTags=true is rejected.
 const alertEmail: unknown = app.node.tryGetContext('alertEmail');
 if (typeof alertEmail !== 'string' || !/^[^@\s]+@[^@\s]+$/.test(alertEmail)) {
   throw new Error(`Set an alert email: cdk deploy -c alertEmail=you@example.com (got ${JSON.stringify(alertEmail)})`);
